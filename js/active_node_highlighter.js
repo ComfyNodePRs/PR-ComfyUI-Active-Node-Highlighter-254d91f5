@@ -14,18 +14,13 @@ import { api } from "/scripts/api.js";
 const EXTENSION_NAME = "ActiveNodeHighlighter";
 
 /**
- * Execution state tracking
- */
-let isExecuting = false;
-
-/**
  * Inverts a hex color string
  * @param {string} color - Hex color like "#RRGGBB" or "#RGB"
  * @returns {string} Inverted hex color
  */
 function invertColor(color) {
     if (!color || typeof color !== 'string') {
-        return color;
+        return null;
     }
 
     // Handle hex colors
@@ -54,125 +49,84 @@ function invertColor(color) {
         return `rgb(${r}, ${g}, ${b})`;
     }
 
-    // Fallback: return a high-contrast default
-    return "#FFFF00";
+    return null;
 }
 
 /**
- * Store for original node colors
- * Map<nodeId, {color: string, bgcolor: string}>
+ * Extension state management
  */
-const originalColors = new Map();
+const state = {
+    // Currently highlighted node ID (only one at a time)
+    currentNodeId: null,
+    // Original colors of the currently highlighted node
+    originalColor: null,
+    originalBgColor: null,
+    // Flag to indicate if execution is in progress
+    isExecuting: false
+};
 
 /**
- * Currently highlighted node ID
+ * Restores the currently highlighted node to its original colors
  */
-let currentHighlightedNodeId = null;
-
-/**
- * Highlights a node by inverting its colors
- * @param {Object} node - LiteGraph node object
- */
-function highlightNode(node) {
-    if (!node) return;
-
-    const nodeId = node.id;
-
-    // Save original colors if not already saved
-    if (!originalColors.has(nodeId)) {
-        originalColors.set(nodeId, {
-            color: node.color,
-            bgcolor: node.bgcolor
-        });
+function restoreCurrentNode() {
+    if (state.currentNodeId === null) {
+        return;
     }
 
-    // Apply inverted colors
-    const origColors = originalColors.get(nodeId);
-    node.color = invertColor(origColors.color || "#333333");
-    node.bgcolor = invertColor(origColors.bgcolor || "#353535");
-
-    // Mark as dirty to trigger redraw - synchronous
-    if (node.setDirtyCanvas) {
-        node.setDirtyCanvas(true, true);
+    const graph = app.graph;
+    if (!graph) {
+        state.currentNodeId = null;
+        return;
     }
-    if (app.canvas) {
-        app.canvas.setDirty(true, true);
-    }
-}
 
-/**
- * Restores a node to its original colors
- * @param {Object} node - LiteGraph node object
- */
-function restoreNode(node) {
-    if (!node) return;
+    const node = graph.getNodeById(state.currentNodeId);
+    if (node) {
+        // Restore original colors (could be undefined, which is fine)
+        node.color = state.originalColor;
+        node.bgcolor = state.originalBgColor;
 
-    const nodeId = node.id;
-    const origColors = originalColors.get(nodeId);
-
-    if (origColors) {
-        node.color = origColors.color;
-        node.bgcolor = origColors.bgcolor;
-        originalColors.delete(nodeId);
-
-        // Mark as dirty to trigger redraw - synchronous
+        // Trigger redraw
         if (node.setDirtyCanvas) {
             node.setDirtyCanvas(true, true);
         }
-        if (app.canvas) {
-            app.canvas.setDirty(true, true);
-        }
     }
+
+    // Clear state
+    state.currentNodeId = null;
+    state.originalColor = null;
+    state.originalBgColor = null;
 }
 
 /**
- * Restores a specific node by ID
- * @param {string|number} nodeId - The node ID to restore
+ * Highlights a node by inverting its colors
+ * @param {number} nodeId - The node ID to highlight
  */
-function restoreNodeById(nodeId) {
+function highlightNode(nodeId) {
     const graph = app.graph;
     if (!graph) return;
 
-    const numericId = typeof nodeId === 'string' ? parseInt(nodeId, 10) : nodeId;
-    const node = graph.getNodeById(numericId);
-    if (node) {
-        restoreNode(node);
-    }
+    const node = graph.getNodeById(nodeId);
+    if (!node) return;
 
-    // Clear current highlight if it matches
-    if (currentHighlightedNodeId === numericId) {
-        currentHighlightedNodeId = null;
-    }
-}
+    // Save original colors BEFORE modifying
+    state.currentNodeId = nodeId;
+    state.originalColor = node.color;
+    state.originalBgColor = node.bgcolor;
 
-/**
- * Restores all nodes to their original colors
- */
-function restoreAllNodes() {
-    const graph = app.graph;
-    if (!graph) return;
+    // Apply inverted colors
+    // Use default ComfyUI node colors if undefined
+    const baseColor = node.color || "#353535";
+    const baseBgColor = node.bgcolor || "#232323";
 
-    // Create a copy of the keys to iterate safely
-    const nodeIds = Array.from(originalColors.keys());
-    for (const nodeId of nodeIds) {
-        const node = graph.getNodeById(nodeId);
-        if (node) {
-            const origColors = originalColors.get(nodeId);
-            if (origColors) {
-                node.color = origColors.color;
-                node.bgcolor = origColors.bgcolor;
-                if (node.setDirtyCanvas) {
-                    node.setDirtyCanvas(true, true);
-                }
-            }
-        }
-    }
-    originalColors.clear();
-    currentHighlightedNodeId = null;
+    const invertedColor = invertColor(baseColor);
+    const invertedBgColor = invertColor(baseBgColor);
 
-    // Trigger canvas redraw
-    if (app.canvas) {
-        app.canvas.setDirty(true, true);
+    if (invertedColor) node.color = invertedColor;
+    if (invertedBgColor) node.bgcolor = invertedBgColor;
+
+    // Trigger redraw
+    if (node.setDirtyCanvas) {
+        node.setDirtyCanvas(true, true);
     }
 }
 
@@ -181,61 +135,48 @@ function restoreAllNodes() {
  * @param {string|number|null} nodeId - The ID of the currently executing node
  */
 function handleExecuting(nodeId) {
-    const graph = app.graph;
-    if (!graph) return;
+    // First, always restore the previous node
+    restoreCurrentNode();
 
-    // If nodeId is null, execution has finished for this prompt
+    // If nodeId is null, execution has finished
     if (nodeId === null || nodeId === undefined) {
-        isExecuting = false;
-        restoreAllNodes();
+        state.isExecuting = false;
+        // Trigger canvas redraw
+        requestAnimationFrame(() => {
+            if (app.canvas) {
+                app.canvas.setDirty(true, true);
+            }
+        });
         return;
     }
-
-    isExecuting = true;
 
     // Convert to number if string
     const numericNodeId = typeof nodeId === 'string' ? parseInt(nodeId, 10) : nodeId;
 
-    // Skip if already highlighting this node
-    if (currentHighlightedNodeId === numericNodeId) {
-        return;
-    }
+    // Highlight the new node
+    highlightNode(numericNodeId);
 
-    // Restore ALL previously highlighted nodes first (not just the current one)
-    // This ensures no stale highlights remain
-    const nodeIds = Array.from(originalColors.keys());
-    for (const prevId of nodeIds) {
-        if (prevId !== numericNodeId) {
-            const prevNode = graph.getNodeById(prevId);
-            if (prevNode) {
-                restoreNode(prevNode);
-            }
+    // Trigger canvas redraw using requestAnimationFrame for performance
+    requestAnimationFrame(() => {
+        if (app.canvas) {
+            app.canvas.setDirty(true, true);
         }
-    }
-
-    // Highlight new node
-    const node = graph.getNodeById(numericNodeId);
-    if (node) {
-        highlightNode(node);
-        currentHighlightedNodeId = numericNodeId;
-    }
+    });
 }
 
 /**
- * Handles when a node has completed execution
- * @param {string|number} nodeId - The ID of the node that finished
+ * Reset all state when execution starts or errors
  */
-function handleNodeExecuted(nodeId) {
-    if (nodeId === null || nodeId === undefined) return;
+function resetState() {
+    restoreCurrentNode();
+    state.isExecuting = false;
 
-    const numericNodeId = typeof nodeId === 'string' ? parseInt(nodeId, 10) : nodeId;
-
-    // Only restore if this is the currently highlighted node
-    // The next executing event will highlight the new node
-    // But if execution is done (isExecuting = false), restore immediately
-    if (!isExecuting && numericNodeId === currentHighlightedNodeId) {
-        restoreNodeById(numericNodeId);
-    }
+    // Trigger canvas redraw
+    requestAnimationFrame(() => {
+        if (app.canvas) {
+            app.canvas.setDirty(true, true);
+        }
+    });
 }
 
 // Register the extension
@@ -243,54 +184,32 @@ app.registerExtension({
     name: EXTENSION_NAME,
 
     async setup() {
-        // Listen for executing events - fires when a node STARTS executing
+        // Listen for executing events
         api.addEventListener("executing", ({ detail }) => {
-            const nodeId = detail?.node ?? detail;
+            // The detail can be {node: nodeId} or just nodeId depending on version
+            let nodeId = null;
+            if (detail && typeof detail === 'object') {
+                nodeId = detail.node;
+            } else {
+                nodeId = detail;
+            }
             handleExecuting(nodeId);
-        });
-
-        // Listen for executed events - fires when a node FINISHES executing
-        api.addEventListener("executed", ({ detail }) => {
-            const nodeId = detail?.node;
-            if (nodeId !== undefined && nodeId !== null) {
-                handleNodeExecuted(nodeId);
-            }
-        });
-
-        // Listen for cached execution - node was skipped due to cache
-        api.addEventListener("execution_cached", ({ detail }) => {
-            // Cached nodes don't need highlighting, but ensure they're not stuck highlighted
-            const nodes = detail?.nodes;
-            if (Array.isArray(nodes)) {
-                for (const nodeId of nodes) {
-                    restoreNodeById(nodeId);
-                }
-            }
         });
 
         // Listen for execution start to ensure clean state
         api.addEventListener("execution_start", () => {
-            isExecuting = true;
-            // Clean up any leftover highlights from previous run
-            restoreAllNodes();
-        });
-
-        // Listen for execution complete
-        api.addEventListener("execution_complete", () => {
-            isExecuting = false;
-            restoreAllNodes();
+            resetState();
+            state.isExecuting = true;
         });
 
         // Listen for execution error to restore colors
         api.addEventListener("execution_error", () => {
-            isExecuting = false;
-            restoreAllNodes();
+            resetState();
         });
 
         // Listen for execution interrupted
         api.addEventListener("execution_interrupted", () => {
-            isExecuting = false;
-            restoreAllNodes();
+            resetState();
         });
 
         console.log(`[${EXTENSION_NAME}] Extension loaded successfully`);
