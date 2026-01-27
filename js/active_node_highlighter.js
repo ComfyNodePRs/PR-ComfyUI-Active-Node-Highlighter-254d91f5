@@ -53,17 +53,32 @@ function invertColor(color) {
 }
 
 /**
- * Extension state management
+ * Extension state management - using a closure to avoid global pollution
  */
-const state = {
+const createState = () => ({
     // Currently highlighted node ID (only one at a time)
     currentNodeId: null,
     // Original colors of the currently highlighted node
-    originalColor: null,
-    originalBgColor: null,
-    // Flag to indicate if execution is in progress
-    isExecuting: false
-};
+    originalColor: undefined,
+    originalBgColor: undefined,
+    // Flag to indicate if execution is ACTUALLY in progress
+    isExecuting: false,
+    // Track if we've been initialized
+    initialized: false
+});
+
+let state = createState();
+
+/**
+ * Trigger canvas redraw
+ */
+function triggerRedraw() {
+    requestAnimationFrame(() => {
+        if (app.canvas) {
+            app.canvas.setDirty(true, true);
+        }
+    });
+}
 
 /**
  * Restores the currently highlighted node to its original colors
@@ -81,7 +96,7 @@ function restoreCurrentNode() {
 
     const node = graph.getNodeById(state.currentNodeId);
     if (node) {
-        // Restore original colors (could be undefined, which is fine)
+        // Restore original colors
         node.color = state.originalColor;
         node.bgcolor = state.originalBgColor;
 
@@ -91,10 +106,10 @@ function restoreCurrentNode() {
         }
     }
 
-    // Clear state
+    // Clear highlighting state
     state.currentNodeId = null;
-    state.originalColor = null;
-    state.originalBgColor = null;
+    state.originalColor = undefined;
+    state.originalBgColor = undefined;
 }
 
 /**
@@ -102,6 +117,11 @@ function restoreCurrentNode() {
  * @param {number} nodeId - The node ID to highlight
  */
 function highlightNode(nodeId) {
+    // CRITICAL: Only highlight if we're actually executing
+    if (!state.isExecuting) {
+        return;
+    }
+
     const graph = app.graph;
     if (!graph) return;
 
@@ -135,18 +155,18 @@ function highlightNode(nodeId) {
  * @param {string|number|null} nodeId - The ID of the currently executing node
  */
 function handleExecuting(nodeId) {
+    // CRITICAL: Ignore if not in execution mode
+    if (!state.isExecuting) {
+        return;
+    }
+
     // First, always restore the previous node
     restoreCurrentNode();
 
     // If nodeId is null, execution has finished
     if (nodeId === null || nodeId === undefined) {
         state.isExecuting = false;
-        // Trigger canvas redraw
-        requestAnimationFrame(() => {
-            if (app.canvas) {
-                app.canvas.setDirty(true, true);
-            }
-        });
+        triggerRedraw();
         return;
     }
 
@@ -156,27 +176,28 @@ function handleExecuting(nodeId) {
     // Highlight the new node
     highlightNode(numericNodeId);
 
-    // Trigger canvas redraw using requestAnimationFrame for performance
-    requestAnimationFrame(() => {
-        if (app.canvas) {
-            app.canvas.setDirty(true, true);
-        }
-    });
+    // Trigger canvas redraw
+    triggerRedraw();
 }
 
 /**
- * Reset all state when execution starts or errors
+ * Called when execution starts
  */
-function resetState() {
+function handleExecutionStart() {
+    // Restore any leftover state first
+    restoreCurrentNode();
+    // Now mark as executing
+    state.isExecuting = true;
+    state.initialized = true;
+}
+
+/**
+ * Reset all state when execution ends or errors
+ */
+function handleExecutionEnd() {
     restoreCurrentNode();
     state.isExecuting = false;
-
-    // Trigger canvas redraw
-    requestAnimationFrame(() => {
-        if (app.canvas) {
-            app.canvas.setDirty(true, true);
-        }
-    });
+    triggerRedraw();
 }
 
 // Register the extension
@@ -184,32 +205,34 @@ app.registerExtension({
     name: EXTENSION_NAME,
 
     async setup() {
-        // Listen for executing events
+        // Reset state on setup to ensure clean start
+        state = createState();
+
+        // Listen for execution start - THIS is when we enable highlighting
+        api.addEventListener("execution_start", () => {
+            handleExecutionStart();
+        });
+
+        // Listen for executing events - only processed if isExecuting is true
         api.addEventListener("executing", ({ detail }) => {
             // The detail can be {node: nodeId} or just nodeId depending on version
             let nodeId = null;
             if (detail && typeof detail === 'object') {
                 nodeId = detail.node;
-            } else {
+            } else if (detail !== undefined) {
                 nodeId = detail;
             }
             handleExecuting(nodeId);
         });
 
-        // Listen for execution start to ensure clean state
-        api.addEventListener("execution_start", () => {
-            resetState();
-            state.isExecuting = true;
-        });
-
         // Listen for execution error to restore colors
         api.addEventListener("execution_error", () => {
-            resetState();
+            handleExecutionEnd();
         });
 
         // Listen for execution interrupted
         api.addEventListener("execution_interrupted", () => {
-            resetState();
+            handleExecutionEnd();
         });
 
         console.log(`[${EXTENSION_NAME}] Extension loaded successfully`);
